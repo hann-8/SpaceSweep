@@ -6,11 +6,13 @@ use std::ptr::{null, null_mut};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_DISPOSITION_INFO,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileDispositionInfo, FileIdInfo,
-    FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, OPEN_EXISTING, SetFileInformationByHandle, VOLUME_NAME_GUID,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileDispositionInfo,
+    FileDispositionInfoEx, FileIdInfo, FileStandardInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OPEN_EXISTING,
+    SetFileInformationByHandle, VOLUME_NAME_GUID,
 };
 
 use crate::windows::{self, Location, Stamp};
@@ -234,24 +236,86 @@ impl CheckedFile {
     }
 
     pub fn request_deletion(self) -> io::Result<()> {
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-        let ok = unsafe {
-            SetFileInformationByHandle(
-                self.file.as_raw_handle(),
-                FileDispositionInfo,
-                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
-                size_of::<FILE_DISPOSITION_INFO>() as u32,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        set_delete_disposition(self.file.as_raw_handle())
     }
+}
+
+fn set_delete_disposition(handle: HANDLE) -> io::Result<()> {
+    let posix = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfoEx,
+            (&posix as *const FILE_DISPOSITION_INFO_EX).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if !matches!(error.raw_os_error(), Some(1 | 50 | 87 | 124)) {
+        return Err(error);
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Remove a single empty subdirectory via a verified handle; non-empty directories are rejected by the filesystem.
+pub fn remove_empty_directory(location: &Location) -> io::Result<()> {
+    if location.relative.as_os_str().is_empty() || !windows::valid_relative(&location.relative) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid subdirectory path",
+        ));
+    }
+    let parent = location
+        .relative
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "parent directory required"))?;
+    let _parents = pin_directory(&Location {
+        volume: location.volume.clone(),
+        relative: parent.to_path_buf(),
+    })?;
+    let path = location.native();
+    let dir = open(
+        &path,
+        DELETE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ,
+        FILE_FLAG_BACKUP_SEMANTICS,
+    )?;
+    let info = basic(dir.as_raw_handle())?;
+    if info.dwFileAttributes & windows::DIRECTORY == 0
+        || info.dwFileAttributes & (windows::SKIP_ATTRIBUTES | windows::PROTECTED_FILE) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "protected or non-ordinary directory",
+        ));
+    }
+    check_final(dir.as_raw_handle(), &path)?;
+    set_delete_disposition(dir.as_raw_handle())
 }
 
 pub fn is_busy(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+pub fn is_not_empty(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(145)
 }
 
 /// Probe whether another handle prevents deleting `path`, without setting a delete disposition.

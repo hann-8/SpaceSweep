@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
@@ -8,12 +9,12 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::checked_file::{CheckedFile, Identity, is_busy};
+use crate::checked_file::{self, CheckedFile, Identity, is_busy};
 use crate::review::{Node, Review};
-use crate::rules::{self, RULES_TEXT, Rule};
+use crate::rules::{self, Action, RULES_TEXT, Rule};
 use crate::scan::{Candidate, Report};
 use crate::store::{Store, digest};
-use crate::windows::{self, Folder, Location, Volume};
+use crate::windows::{self, Folder, Location, Stamp, Volume};
 
 #[derive(Deserialize, Serialize)]
 struct Snapshot {
@@ -550,6 +551,15 @@ struct VolumeChange {
 }
 
 #[derive(Debug, Serialize)]
+struct RootRemaining {
+    rule_id: String,
+    root: PathBuf,
+    files: u64,
+    logical_bytes: u64,
+    reasons: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ApplyReport {
     plan_id: String,
     elapsed_ms: u64,
@@ -559,6 +569,9 @@ pub struct ApplyReport {
     skipped_files: u64,
     failed_files: u64,
     unattempted_files: usize,
+    removed_directories: u64,
+    verified_absent_files: u64,
+    remaining_in_roots: Vec<RootRemaining>,
     cancelled: bool,
     outcomes: BTreeMap<String, u64>,
     volumes: Vec<VolumeChange>,
@@ -592,6 +605,122 @@ fn available(volume: &str, volumes: &[Volume]) -> Option<u64> {
         .map(|space| space.available_bytes)
 }
 
+fn location_key(location: &Location) -> (String, String) {
+    (
+        location.volume.to_ascii_lowercase(),
+        location.relative.to_string_lossy().to_lowercase(),
+    )
+}
+
+fn collect_subdirectories(root: &Location) -> Vec<Location> {
+    let mut result = Vec::new();
+    let mut pending = vec![root.clone()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = fs::read_dir(directory.native()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let stamp = Stamp::from(&meta);
+            if !meta.is_dir() || stamp.attributes & windows::SKIP_ATTRIBUTES != 0 {
+                continue;
+            }
+            let child = directory.child(entry.file_name());
+            result.push(child.clone());
+            pending.push(child);
+        }
+    }
+    result.sort_by(|a, b| {
+        Reverse(a.relative.components().count())
+            .cmp(&Reverse(b.relative.components().count()))
+            .then_with(|| a.relative.cmp(&b.relative))
+    });
+    result
+}
+
+fn inspect_remaining_root(
+    rule_id: &str,
+    root: &Location,
+    rule: Option<&Rule>,
+    volumes: &[Volume],
+    planned: &HashMap<(String, String), (&'static str, String)>,
+    now: u64,
+) -> Option<RootRemaining> {
+    let display = windows::view(root, volumes);
+    if let Err(error) = windows::check_directory(root) {
+        let mut reasons = BTreeMap::new();
+        count(&mut reasons, open_reason(&error));
+        return Some(RootRemaining {
+            rule_id: rule_id.to_owned(),
+            root: display,
+            files: 0,
+            logical_bytes: 0,
+            reasons,
+        });
+    }
+    let recursive = rule.is_some_and(Rule::recursive);
+    let mut files = 0u64;
+    let mut logical_bytes = 0u64;
+    let mut reasons = BTreeMap::new();
+    let mut pending = vec![root.clone()];
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(directory.native()) {
+            Ok(entries) => entries,
+            Err(error) => {
+                count(&mut reasons, open_reason(&error));
+                continue;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let stamp = Stamp::from(&meta);
+            if stamp.attributes & windows::SKIP_ATTRIBUTES != 0 {
+                continue;
+            }
+            let location = directory.child(entry.file_name());
+            if meta.is_dir() {
+                if recursive {
+                    pending.push(location);
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            files += 1;
+            logical_bytes = logical_bytes.saturating_add(stamp.size);
+            let reason = match planned.get(&location_key(&location)) {
+                Some(("deleted", _)) => "recreated",
+                Some(("submitted", _)) => "deletion_pending_or_recreated",
+                Some(("skipped" | "failed", reason)) => reason.as_str(),
+                Some(("unattempted", _)) => "unattempted",
+                _ => {
+                    if rule.is_some_and(|rule| rule.matches(&location.relative, stamp, now)) {
+                        "new_or_not_in_plan"
+                    } else {
+                        "outside_rule"
+                    }
+                }
+            };
+            count(&mut reasons, reason);
+        }
+    }
+    (files > 0 || !reasons.is_empty()).then_some(RootRemaining {
+        rule_id: rule_id.to_owned(),
+        root: display,
+        files,
+        logical_bytes,
+        reasons,
+    })
+}
+
 fn run_plan(
     store: &Store,
     plan_id: String,
@@ -602,6 +731,8 @@ fn run_plan(
 ) -> Result<ApplyReport> {
     let (mut receipt, receipt_file) = store.receipt()?;
     let mut affected = BTreeMap::new();
+    let mut involved_roots = BTreeMap::new();
+    let mut planned = HashMap::new();
     for item in &plan.items {
         let id = &item.candidate.location.volume;
         affected.entry(id.clone()).or_insert_with(|| VolumeChange {
@@ -614,6 +745,13 @@ fn run_plan(
             available_after: None,
             available_change_bytes: None,
         });
+        involved_roots
+            .entry(root_key(&item.candidate.rule_id, &item.candidate.root))
+            .or_insert_with(|| (item.candidate.rule_id.clone(), item.candidate.root.clone()));
+        planned.insert(
+            location_key(&item.candidate.location),
+            ("unattempted", "unattempted".to_owned()),
+        );
     }
     let mut report = ApplyReport {
         plan_id,
@@ -624,6 +762,9 @@ fn run_plan(
         skipped_files: 0,
         failed_files: 0,
         unattempted_files: plan.items.len(),
+        removed_directories: 0,
+        verified_absent_files: 0,
+        remaining_in_roots: Vec::new(),
         cancelled: false,
         outcomes: BTreeMap::new(),
         volumes: Vec::new(),
@@ -631,13 +772,26 @@ fn run_plan(
         receipt_error: None,
     };
     let now = rules::windows_time_now();
+    let mut prunable_roots = BTreeMap::new();
+    let mut attempted_removed = Vec::new();
     for item in &plan.items {
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
             break;
         }
         let outcome = match eligible(&item.candidate, ready, volumes, now) {
-            Ok(rule) => perform(item, rule),
+            Ok(rule) => {
+                let can_prune = rule.recursive() && rule.action == Action::CacheFiles;
+                let outcome = perform(item, rule);
+                if can_prune && matches!(outcome.status, "deleted" | "submitted") {
+                    prunable_roots
+                        .entry(root_key(&item.candidate.rule_id, &item.candidate.root))
+                        .or_insert_with(|| {
+                            (item.candidate.rule_id.clone(), item.candidate.root.clone())
+                        });
+                }
+                outcome
+            }
             Err(reason) => Outcome::skip(reason),
         };
         match outcome.status {
@@ -646,11 +800,19 @@ fn run_plan(
                 report.deleted_logical_bytes = report
                     .deleted_logical_bytes
                     .saturating_add(item.candidate.stamp.size);
+                attempted_removed.push(&item.candidate.location);
             }
-            "submitted" => report.submitted_files += 1,
+            "submitted" => {
+                report.submitted_files += 1;
+                attempted_removed.push(&item.candidate.location);
+            }
             "skipped" => report.skipped_files += 1,
             _ => report.failed_files += 1,
         }
+        planned.insert(
+            location_key(&item.candidate.location),
+            (outcome.status, outcome.reason.clone()),
+        );
         report.unattempted_files -= 1;
         count(&mut report.outcomes, &outcome.reason);
         let entry = serde_json::json!({
@@ -661,6 +823,67 @@ fn run_plan(
         if let Err(error) = writeln!(receipt, "{entry}") {
             report.receipt_error = Some(error.to_string());
             break;
+        }
+    }
+    if !report.cancelled && report.receipt_error.is_none() {
+        'prune: for (rule_id, root) in prunable_roots.values() {
+            if cancel.load(Ordering::Relaxed) {
+                report.cancelled = true;
+                break;
+            }
+            if windows::check_directory(root).is_err() {
+                continue;
+            }
+            if ready
+                .rule(rule_id)
+                .is_none_or(|rule| rule.running_block_reason(root).is_some())
+            {
+                continue;
+            }
+            for subdir in collect_subdirectories(root) {
+                if cancel.load(Ordering::Relaxed) {
+                    report.cancelled = true;
+                    break 'prune;
+                }
+                let outcome = match checked_file::remove_empty_directory(&subdir) {
+                    Ok(()) => {
+                        report.removed_directories += 1;
+                        Outcome {
+                            status: "deleted",
+                            reason: "deleted".into(),
+                            os_error: None,
+                        }
+                    }
+                    Err(error) if checked_file::is_not_empty(&error) => Outcome::skip("not_empty"),
+                    Err(error) => Outcome {
+                        os_error: Some(error.to_string()),
+                        ..Outcome::skip(open_reason(&error))
+                    },
+                };
+                let entry = serde_json::json!({
+                    "kind": "directory",
+                    "path": windows::view(&subdir, volumes),
+                    "rule_id": rule_id,
+                    "outcome": outcome,
+                });
+                if let Err(error) = writeln!(receipt, "{entry}") {
+                    report.receipt_error = Some(error.to_string());
+                    break 'prune;
+                }
+            }
+        }
+    }
+    for location in attempted_removed {
+        if matches!(fs::symlink_metadata(location.native()), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        {
+            report.verified_absent_files += 1;
+        }
+    }
+    for (rule_id, root) in involved_roots.values() {
+        if let Some(remaining) =
+            inspect_remaining_root(rule_id, root, ready.rule(rule_id), volumes, &planned, now)
+        {
+            report.remaining_in_roots.push(remaining);
         }
     }
     if let Err(error) = receipt.sync_data() {
@@ -685,8 +908,6 @@ mod tests {
     use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::time::{Duration, SystemTime};
-
-    use crate::rules::Action;
 
     fn test_ready(rule: Rule, roots: Vec<Location>) -> ReadyRules {
         let id = rule.id.clone();
@@ -967,5 +1188,309 @@ mod tests {
         assert_eq!(result.reason, "protected_path_or_file");
         assert_eq!(fs::read(other.join("sample.tmp")).unwrap(), [3, 4]);
         fs::remove_dir(old_dir).unwrap();
+    }
+
+    fn scan_directory(path: &Path) -> Report {
+        crate::scan::run(
+            crate::scan::Options {
+                volumes: Vec::new(),
+                path: Some(path.to_owned()),
+                deep: false,
+                discover: true,
+                top: 0,
+                max_seconds: None,
+                progress: false,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn discovered_chromium_cache_cleans_only_cache_files_and_keeps_root_and_profile_data() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state_dir = fixture.path().join("state");
+        let app_root = fixture.path().join("app");
+        let profile = app_root.join("Default");
+        let cache_data = profile.join("Cache/Cache_Data");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&cache_data).unwrap();
+        for name in ["index", "data_0", "data_1", "data_2", "data_3", "f_000001"] {
+            fs::write(cache_data.join(name), b"cache-bytes").unwrap();
+        }
+        fs::write(profile.join("Cookies"), b"keep-cookies").unwrap();
+        fs::write(profile.join("Preferences"), b"keep-prefs").unwrap();
+
+        let mut report = scan_directory(&app_root);
+        let findings = &report.discovery.as_ref().unwrap().findings;
+        assert_eq!(findings.len(), 1);
+        let preview_source = findings[0].preview.as_ref().unwrap();
+        assert_eq!(preview_source.rule_id, "cache.chromium_disk");
+        assert_eq!(preview_source.files, 6);
+        assert!(preview_source.blocked_by.is_none());
+
+        let store = Store::open(Some(&state_dir)).unwrap();
+        save_scan(&store, &mut report).unwrap();
+        let scan_id = report.scan_id.unwrap();
+        let preview = plan(
+            &store,
+            Selections {
+                scans: vec![scan_id],
+                include_group: Vec::new(),
+                exclude_group: Vec::new(),
+                exclude_rule: Vec::new(),
+                exclude_volume: Vec::new(),
+                exclude_file: Vec::new(),
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(preview.files, 6);
+        assert!(preview.prune_empty_directories);
+        assert!(preview.blocked_roots.is_empty());
+
+        let volumes = windows::volumes().unwrap();
+        let mut ready = ReadyRules::new(&volumes).unwrap();
+        let saved_plan: Plan = store.read("plan", &preview.plan_id).unwrap();
+        let applied = run_plan(
+            &store,
+            preview.plan_id,
+            saved_plan,
+            &volumes,
+            &mut ready,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(applied.deleted_files, 6);
+        assert_eq!(applied.verified_absent_files, 6);
+        assert_eq!(applied.removed_directories, 0);
+        assert!(applied.remaining_in_roots.is_empty());
+        assert!(cache_data.is_dir());
+        assert!(fs::read_dir(&cache_data).unwrap().next().is_none());
+        assert_eq!(fs::read(profile.join("Cookies")).unwrap(), b"keep-cookies");
+        assert_eq!(
+            fs::read(profile.join("Preferences")).unwrap(),
+            b"keep-prefs"
+        );
+    }
+
+    #[test]
+    fn ancestor_lockfile_blocks_chromium_cache_with_app_running() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state_dir = fixture.path().join("state");
+        let app_root = fixture.path().join("app");
+        let cache_data = app_root.join("Default/Cache/Cache_Data");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&cache_data).unwrap();
+        for name in ["index", "data_0", "f_000001"] {
+            fs::write(cache_data.join(name), b"cache").unwrap();
+        }
+        fs::write(app_root.join("lockfile"), b"").unwrap();
+
+        let mut report = scan_directory(&app_root);
+        let findings = &report.discovery.as_ref().unwrap().findings;
+        assert_eq!(findings.len(), 1);
+        let preview_source = findings[0].preview.as_ref().unwrap();
+        assert_eq!(preview_source.files, 0);
+        assert_eq!(preview_source.blocked_by.as_deref(), Some("app_running"));
+        assert!(report.candidates.is_empty());
+
+        let store = Store::open(Some(&state_dir)).unwrap();
+        save_scan(&store, &mut report).unwrap();
+        let preview = plan(
+            &store,
+            Selections {
+                scans: vec![report.scan_id.unwrap()],
+                include_group: Vec::new(),
+                exclude_group: Vec::new(),
+                exclude_rule: Vec::new(),
+                exclude_volume: Vec::new(),
+                exclude_file: Vec::new(),
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(preview.files, 0);
+        assert_eq!(preview.blocked_roots["app_running"], 1);
+    }
+
+    #[test]
+    fn code_cache_apply_prunes_empty_subdirectories_and_keeps_root() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state_dir = fixture.path().join("state");
+        let app_root = fixture.path().join("app");
+        let code_cache = app_root.join("Default/Code Cache");
+        let index_dir = code_cache.join("js/index-dir");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&index_dir).unwrap();
+        fs::write(code_cache.join("js/index"), b"idx").unwrap();
+        fs::write(index_dir.join("the-real-index"), b"real").unwrap();
+
+        let mut report = scan_directory(&app_root);
+        let store = Store::open(Some(&state_dir)).unwrap();
+        save_scan(&store, &mut report).unwrap();
+        let preview = plan(
+            &store,
+            Selections {
+                scans: vec![report.scan_id.unwrap()],
+                include_group: Vec::new(),
+                exclude_group: Vec::new(),
+                exclude_rule: Vec::new(),
+                exclude_volume: Vec::new(),
+                exclude_file: Vec::new(),
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(preview.files, 2);
+
+        let volumes = windows::volumes().unwrap();
+        let mut ready = ReadyRules::new(&volumes).unwrap();
+        let saved_plan: Plan = store.read("plan", &preview.plan_id).unwrap();
+        let applied = run_plan(
+            &store,
+            preview.plan_id,
+            saved_plan,
+            &volumes,
+            &mut ready,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(applied.deleted_files, 2);
+        assert_eq!(applied.verified_absent_files, 2);
+        assert_eq!(applied.removed_directories, 2);
+        assert!(applied.remaining_in_roots.is_empty());
+        assert!(code_cache.is_dir());
+        assert!(!code_cache.join("js").exists());
+        assert!(!index_dir.exists());
+        let receipt_text = fs::read_to_string(&applied.receipt_file).unwrap();
+        assert!(receipt_text.contains("\"kind\":\"directory\""));
+    }
+
+    #[test]
+    fn new_file_written_after_plan_preserves_file_and_its_subdirectory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state_dir = fixture.path().join("state");
+        let app_root = fixture.path().join("app");
+        let code_cache = app_root.join("Default/Code Cache");
+        let index_dir = code_cache.join("js/index-dir");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&index_dir).unwrap();
+        fs::write(code_cache.join("js/index"), b"idx").unwrap();
+        fs::write(index_dir.join("the-real-index"), b"real").unwrap();
+
+        let mut report = scan_directory(&app_root);
+        let store = Store::open(Some(&state_dir)).unwrap();
+        save_scan(&store, &mut report).unwrap();
+        let preview = plan(
+            &store,
+            Selections {
+                scans: vec![report.scan_id.unwrap()],
+                include_group: Vec::new(),
+                exclude_group: Vec::new(),
+                exclude_rule: Vec::new(),
+                exclude_volume: Vec::new(),
+                exclude_file: Vec::new(),
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(preview.files, 2);
+
+        let new_file = index_dir.join("written-after-plan");
+        fs::write(&new_file, b"fresh").unwrap();
+
+        let volumes = windows::volumes().unwrap();
+        let mut ready = ReadyRules::new(&volumes).unwrap();
+        let saved_plan: Plan = store.read("plan", &preview.plan_id).unwrap();
+        let applied = run_plan(
+            &store,
+            preview.plan_id,
+            saved_plan,
+            &volumes,
+            &mut ready,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(applied.deleted_files, 2);
+        assert_eq!(applied.verified_absent_files, 2);
+        assert_eq!(applied.removed_directories, 0);
+        assert_eq!(fs::read(&new_file).unwrap(), b"fresh");
+        assert!(index_dir.is_dir());
+        assert_eq!(applied.remaining_in_roots.len(), 1);
+        assert_eq!(applied.remaining_in_roots[0].files, 1);
+        assert_eq!(
+            applied.remaining_in_roots[0].reasons["new_or_not_in_plan"],
+            1
+        );
+    }
+
+    #[test]
+    fn cache_root_replaced_by_junction_after_plan_skips_everything() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state_dir = fixture.path().join("state");
+        let app_root = fixture.path().join("app");
+        let cache_data = app_root.join("Default/Cache/Cache_Data");
+        let outside = fixture.path().join("outside-target");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&cache_data).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for name in ["index", "data_0", "f_000001"] {
+            fs::write(cache_data.join(name), b"planned").unwrap();
+            fs::write(outside.join(name), b"keep-outside").unwrap();
+        }
+
+        let mut report = scan_directory(&app_root);
+        let store = Store::open(Some(&state_dir)).unwrap();
+        save_scan(&store, &mut report).unwrap();
+        let preview = plan(
+            &store,
+            Selections {
+                scans: vec![report.scan_id.unwrap()],
+                include_group: Vec::new(),
+                exclude_group: Vec::new(),
+                exclude_rule: Vec::new(),
+                exclude_volume: Vec::new(),
+                exclude_file: Vec::new(),
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(preview.files, 3);
+
+        fs::rename(&cache_data, fixture.path().join("moved-cache")).unwrap();
+        let junction = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "New-Item -ItemType Junction -Path $env:SPACESWEEP_TEST_LINK -Target $env:SPACESWEEP_TEST_TARGET -ErrorAction Stop | Out-Null"])
+            .env("SPACESWEEP_TEST_LINK", &cache_data)
+            .env("SPACESWEEP_TEST_TARGET", &outside)
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(
+            junction.status.success(),
+            "{}",
+            String::from_utf8_lossy(&junction.stderr)
+        );
+
+        let volumes = windows::volumes().unwrap();
+        let mut ready = ReadyRules::new(&volumes).unwrap();
+        let saved_plan: Plan = store.read("plan", &preview.plan_id).unwrap();
+        let applied = run_plan(
+            &store,
+            preview.plan_id,
+            saved_plan,
+            &volumes,
+            &mut ready,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(applied.deleted_files, 0);
+        assert_eq!(applied.skipped_files, 3);
+        assert_eq!(applied.removed_directories, 0);
+        for name in ["index", "data_0", "f_000001"] {
+            assert_eq!(fs::read(outside.join(name)).unwrap(), b"keep-outside");
+        }
+        fs::remove_dir(&cache_data).unwrap();
     }
 }
