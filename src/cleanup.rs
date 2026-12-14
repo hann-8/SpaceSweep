@@ -33,6 +33,8 @@ struct ScopedReview {
 struct ReviewTarget {
     rule_id: String,
     root: Location,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocked_by: Option<String>,
 }
 
 fn same_location(a: &Location, b: &Location) -> bool {
@@ -102,6 +104,13 @@ impl ReadyRules {
         self.rules.get(rule_id)
     }
 
+    fn blocked_reason(&self, rule_id: &str, root: &Location) -> Option<&str> {
+        match self.checked.get(&(rule_id.to_owned(), root.clone()))? {
+            Ok(()) => None,
+            Err(reason) => Some(reason.as_str()),
+        }
+    }
+
     fn check_root(
         &mut self,
         rule_id: &str,
@@ -163,6 +172,7 @@ pub fn save_scan(store: &Store, report: &mut Report) -> Result<()> {
                 Some(ReviewTarget {
                     rule_id: preview.rule_id.clone(),
                     root,
+                    blocked_by: preview.blocked_by.clone(),
                 })
             });
             Some(ScopedReview { review, target })
@@ -197,13 +207,23 @@ pub struct Preview {
     plan_id: String,
     plan_file: PathBuf,
     action: &'static str,
+    prune_empty_directories: bool,
     groups: Vec<Group>,
+    blocked_roots: BTreeMap<String, u64>,
     not_included: BTreeMap<String, u64>,
     files: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     include_groups: Vec<Node>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     exclude_groups: Vec<Node>,
+}
+
+fn root_key(rule_id: &str, root: &Location) -> (String, String, String) {
+    (
+        rule_id.to_owned(),
+        root.volume.to_ascii_lowercase(),
+        root.relative.to_string_lossy().to_lowercase(),
+    )
 }
 
 pub struct Selections {
@@ -299,6 +319,22 @@ fn build_preview(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut not_included = BTreeMap::new();
+    let mut blocked_root_map = HashMap::new();
+    for group in &review_groups {
+        let Some(target) = &group.target else {
+            continue;
+        };
+        let Some(reason) = &target.blocked_by else {
+            continue;
+        };
+        if review_exclusion(Some(&group.review), &include_groups, &exclude_groups).is_some()
+            || selections.exclude_rule.contains(&target.rule_id)
+            || excluded_volumes.contains(&target.root.volume)
+        {
+            continue;
+        }
+        blocked_root_map.insert(root_key(&target.rule_id, &target.root), reason.clone());
+    }
     let mut items = Vec::new();
     let mut identities = HashSet::new();
     let now = rules::windows_time_now();
@@ -324,9 +360,14 @@ fn build_preview(
             count(&mut not_included, "excluded");
             continue;
         }
+        let rule_id = candidate.rule_id.clone();
+        let root = candidate.root.clone();
         let item = match prepare_item(candidate, ready, volumes, now) {
             Ok(item) => item,
             Err(reason) => {
+                if let Some(root_reason) = ready.blocked_reason(&rule_id, &root) {
+                    blocked_root_map.insert(root_key(&rule_id, &root), root_reason.to_owned());
+                }
                 count(&mut not_included, &reason);
                 continue;
             }
@@ -336,6 +377,10 @@ fn build_preview(
             continue;
         }
         items.push(item);
+    }
+    let mut blocked_roots = BTreeMap::new();
+    for reason in blocked_root_map.values() {
+        count(&mut blocked_roots, reason);
     }
     items.sort_by(|a, b| {
         let sort_key = |item: &PlanItem| {
@@ -389,7 +434,9 @@ fn build_preview(
         plan_id,
         plan_file,
         action: "permanent_delete",
+        prune_empty_directories: true,
         groups,
+        blocked_roots,
         not_included,
         files,
         include_groups,
@@ -421,7 +468,7 @@ fn prepare_item(
 ) -> std::result::Result<PlanItem, String> {
     eligible(&candidate, ready, volumes, now)?;
     let handle =
-        CheckedFile::open(&candidate.location, false).map_err(|e| open_reason(&e).to_owned())?;
+        CheckedFile::open(&candidate.location, true).map_err(|e| open_reason(&e).to_owned())?;
     if handle.stamp != candidate.stamp {
         return Err("changed_since_scan".into());
     }
@@ -707,6 +754,7 @@ mod tests {
                 target: Some(ReviewTarget {
                     rule_id: rule.id.clone(),
                     root: root.clone(),
+                    blocked_by: None,
                 }),
             })
             .collect();
@@ -762,12 +810,33 @@ mod tests {
             .unwrap();
         let mut ready = test_ready(rule.clone(), vec![root.clone()]);
         let old = SystemTime::now() - Duration::from_secs(9 * 24 * 60 * 60);
-        for name in ["allowed.tmp", "replaced.tmp", "locked.tmp", "hardlink.tmp"] {
+        for name in [
+            "allowed.tmp",
+            "replaced.tmp",
+            "locked.tmp",
+            "busy-at-preview.tmp",
+            "hardlink.tmp",
+        ] {
             write_old(&fixture.path().join(name), &[1, 2, 3, 4], old);
         }
         let hardlink = fixture.path().join("has-link.bin");
         fs::hard_link(fixture.path().join("hardlink.tmp"), &hardlink).unwrap();
+        let _preview_lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(fixture.path().join("busy-at-preview.tmp"))
+            .unwrap();
         let now = rules::windows_time_now();
+        assert_eq!(
+            prepare_item(
+                from_fixture(&rule, &root, "busy-at-preview.tmp"),
+                &mut ready,
+                &volumes,
+                now
+            )
+            .unwrap_err(),
+            "in_use"
+        );
         assert_eq!(
             prepare_item(
                 from_fixture(&rule, &root, "hardlink.tmp"),
