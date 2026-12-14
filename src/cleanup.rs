@@ -391,7 +391,7 @@ impl Outcome {
     }
 }
 
-fn perform(item: &PlanItem, rule: &Rule) -> Outcome {
+fn perform(item: &PlanItem, _rule: &Rule) -> Outcome {
     let location = &item.candidate.location;
     let handle = match CheckedFile::open(location, true) {
         Ok(handle) => handle,
@@ -404,11 +404,6 @@ fn perform(item: &PlanItem, rule: &Rule) -> Outcome {
     };
     if handle.identity != item.identity || handle.stamp != item.candidate.stamp {
         return Outcome::skip("changed_since_preview");
-    }
-    if rule.action == Action::ChromeHttpCache
-        && !matches!(windows::process_running("chrome.exe"), Ok(false))
-    {
-        return Outcome::skip("chrome_running_or_state_unavailable");
     }
     match handle.request_deletion() {
         Ok(()) => {
@@ -777,23 +772,6 @@ mod tests {
         .unwrap();
         assert_eq!(repeated.deleted_files, 0);
         assert_eq!(repeated.outcomes["missing"], 1);
-    }
-
-    #[test]
-    fn chrome_file_patterns_exclude_profile_data() {
-        for name in ["index", "data_0", "data_3", "f_00a001"] {
-            assert!(rules::chrome_blockfile_name(name), "{name}");
-        }
-        for name in [
-            "History",
-            "Cookies",
-            "Preferences",
-            "other.tmp",
-            "f_example",
-            "index-dir",
-        ] {
-            assert!(!rules::chrome_blockfile_name(name), "{name}");
-        }
     }
 
     #[test]

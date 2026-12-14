@@ -253,3 +253,11 @@ impl CheckedFile {
 pub fn is_busy(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(32 | 33))
 }
+
+/// Probe whether another handle prevents deleting `path`, without setting a delete disposition.
+pub fn path_is_busy(path: &Path) -> bool {
+    matches!(
+        open(path, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, 0),
+        Err(error) if is_busy(&error)
+    )
+}

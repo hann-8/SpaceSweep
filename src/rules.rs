@@ -8,6 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::checked_file;
+use crate::discovery::{self, Kind};
 use crate::windows::{self, Folder, Location, Stamp, Volume};
 
 pub const RULES_TEXT: &str = include_str!("../rules/windows.toml");
@@ -20,18 +22,211 @@ const SEVEN_DAYS: u64 = 7 * 24 * 60 * 60 * TICKS_PER_SECOND;
 pub enum Action {
     Usage,
     OldTemp,
-    ChromeHttpCache,
+    CacheFiles,
     Installers,
 }
 
 impl Action {
-    pub fn recursive(self) -> bool {
-        self == Self::Usage
+    pub fn can_delete(self) -> bool {
+        matches!(self, Self::OldTemp | Self::CacheFiles)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layout {
+    ChromiumDiskCache,
+    ChromiumCodeCache,
+    CrxCache,
+    FirefoxCache2,
+    NpmCacache,
+    PipCache,
+    CrashDumps,
+    Thumbcache,
+}
+
+impl Layout {
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::ChromiumDiskCache => Kind::BrowserCache,
+            Self::ChromiumCodeCache => Kind::BrowserCodeCache,
+            Self::CrxCache => Kind::BrowserComponentCache,
+            Self::FirefoxCache2 => Kind::FirefoxCache,
+            Self::NpmCacache => Kind::NpmCache,
+            Self::PipCache => Kind::PipCache,
+            Self::CrashDumps => Kind::CrashDumps,
+            Self::Thumbcache => Kind::Thumbnails,
+        }
     }
 
-    pub fn can_delete(self) -> bool {
-        matches!(self, Self::OldTemp | Self::ChromeHttpCache)
+    pub fn recursive(self) -> bool {
+        matches!(
+            self,
+            Self::ChromiumDiskCache
+                | Self::ChromiumCodeCache
+                | Self::FirefoxCache2
+                | Self::NpmCacache
+                | Self::PipCache
+        )
     }
+
+    pub fn verify_root(self, root: &Location, volumes: &[Volume]) -> bool {
+        match self {
+            Self::ChromiumDiskCache => discovery::cache_layout(root) == Some(Kind::BrowserCache),
+            Self::ChromiumCodeCache => {
+                discovery::cache_layout(root) == Some(Kind::BrowserCodeCache)
+            }
+            Self::CrxCache => {
+                let Some(name) = root.relative.file_name().and_then(OsStr::to_str) else {
+                    return false;
+                };
+                if !name.eq_ignore_ascii_case("component_crx_cache") {
+                    return false;
+                }
+                let Some(parent) = root.relative.parent() else {
+                    return false;
+                };
+                let parent_dir = Path::new(&root.volume).join(parent);
+                discovery::layout_marker(&parent_dir, "Local State", false)
+            }
+            Self::FirefoxCache2 => discovery::cache_layout(root) == Some(Kind::FirefoxCache),
+            Self::NpmCacache => discovery::cache_layout(root) == Some(Kind::NpmCache),
+            Self::PipCache => {
+                let Some(name) = root.relative.file_name().and_then(OsStr::to_str) else {
+                    return false;
+                };
+                if !["http-v2", "http", "wheels"]
+                    .iter()
+                    .any(|expected| name.eq_ignore_ascii_case(expected))
+                {
+                    return false;
+                }
+                let Some(parent) = root.relative.parent() else {
+                    return false;
+                };
+                let Some(parent_name) = parent.file_name().and_then(OsStr::to_str) else {
+                    return false;
+                };
+                if !parent_name.eq_ignore_ascii_case("Cache") {
+                    return false;
+                }
+                let Some(grandparent) = parent.parent() else {
+                    return false;
+                };
+                grandparent
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("pip"))
+            }
+            Self::CrashDumps => {
+                known_location_matches(root, Folder::LocalAppData, Path::new("CrashDumps"), volumes)
+            }
+            Self::Thumbcache => known_location_matches(
+                root,
+                Folder::LocalAppData,
+                Path::new("Microsoft/Windows/Explorer"),
+                volumes,
+            ),
+        }
+    }
+
+    pub fn running_block_reason(self, root: &Location) -> Option<&'static str> {
+        match self {
+            Self::ChromiumDiskCache => {
+                if has_ancestor_lockfile(root, 4) {
+                    return Some("app_running");
+                }
+                let native = root.native();
+                if ["index", "data_0", "data_1", "data_2", "data_3"]
+                    .into_iter()
+                    .any(|name| checked_file::path_is_busy(&native.join(name)))
+                {
+                    return Some("app_running");
+                }
+                None
+            }
+            Self::ChromiumCodeCache => has_ancestor_lockfile(root, 3).then_some("app_running"),
+            Self::CrxCache => has_ancestor_lockfile(root, 1).then_some("app_running"),
+            Self::FirefoxCache2 => match windows::process_running("firefox.exe") {
+                Ok(true) => Some("firefox_running"),
+                Err(_) => Some("firefox_process_state_unavailable"),
+                Ok(false) => None,
+            },
+            Self::NpmCacache | Self::PipCache | Self::CrashDumps => None,
+            Self::Thumbcache => checked_file::path_is_busy(&root.native().join("thumbcache_idx.db"))
+                .then_some("in_use_by_explorer"),
+        }
+    }
+
+    pub fn matches_file(self, file: &Path) -> bool {
+        match self {
+            Self::ChromiumDiskCache
+            | Self::ChromiumCodeCache
+            | Self::FirefoxCache2
+            | Self::NpmCacache
+            | Self::PipCache => true,
+            Self::CrxCache => file
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case("metadata.json")
+                        || (name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                }),
+            Self::CrashDumps => file
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dmp")),
+            Self::Thumbcache => {
+                let is_db = file
+                    .extension()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("db"));
+                let is_thumbcache = file
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| {
+                        name.len() > "thumbcache_".len()
+                            && name[.."thumbcache_".len()].eq_ignore_ascii_case("thumbcache_")
+                    });
+                is_db && is_thumbcache
+            }
+        }
+    }
+}
+
+fn known_location_matches(
+    root: &Location,
+    folder: Folder,
+    subpath: &Path,
+    volumes: &[Volume],
+) -> bool {
+    let Ok(base) = folder.known() else {
+        return false;
+    };
+    let Some(expected) = windows::locate(&base.join(subpath), volumes) else {
+        return false;
+    };
+    root.volume == expected.volume
+        && windows::relative_to(&root.relative, &expected.relative)
+            .is_some_and(|suffix| suffix.as_os_str().is_empty())
+}
+
+fn has_ancestor_lockfile(root: &Location, max_levels: usize) -> bool {
+    let mut current = root.relative.as_path();
+    for _ in 0..max_levels {
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        let lockfile = Path::new(&root.volume).join(parent).join("lockfile");
+        if fs::symlink_metadata(&lockfile).is_ok() {
+            return true;
+        }
+        current = parent;
+    }
+    false
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -44,7 +239,7 @@ pub struct Rule {
     pub path: PathBuf,
     #[serde(default)]
     pub profiles: bool,
-    pub verified_major: Option<u32>,
+    pub layout: Option<Layout>,
     pub action: Action,
     pub note: String,
 }
@@ -56,8 +251,12 @@ struct Bundle {
 }
 
 pub fn load() -> Result<Vec<Rule>> {
-    let bundle: Bundle = toml::from_str(RULES_TEXT)?;
-    let mut ids = std::collections::HashSet::new();
+    parse(RULES_TEXT)
+}
+
+pub fn parse(text: &str) -> Result<Vec<Rule>> {
+    let bundle: Bundle = toml::from_str(text)?;
+    let mut ids = HashSet::new();
     for rule in &bundle.rules {
         ensure!(
             windows::valid_relative(&rule.path),
@@ -65,21 +264,26 @@ pub fn load() -> Result<Vec<Rule>> {
             rule.id
         );
         ensure!(ids.insert(&rule.id), "duplicate rule: {}", rule.id);
+        let is_discovered = matches!(rule.anchor, Folder::Discovered);
+        ensure!(
+            is_discovered == rule.layout.is_some()
+                && is_discovered == (rule.action == Action::CacheFiles),
+            "discovered rules require layout and cache_files action: {}",
+            rule.id
+        );
+        if is_discovered {
+            ensure!(
+                rule.path.as_os_str().is_empty() && !rule.profiles,
+                "discovered rule must not specify a fixed path or profiles: {}",
+                rule.id
+            );
+        }
         if rule.action == Action::OldTemp {
             ensure!(
                 matches!(rule.anchor, Folder::LocalAppData)
                     && rule.path == Path::new("Temp")
                     && !rule.profiles,
                 "temporary file rule must use the current user's LocalAppData Temp"
-            );
-        }
-        if rule.action == Action::ChromeHttpCache {
-            ensure!(
-                matches!(rule.anchor, Folder::LocalAppData)
-                    && rule.path == Path::new("Google/Chrome/User Data")
-                    && rule.profiles
-                    && rule.verified_major.is_some(),
-                "Chrome cache rule must use the verified profile layout"
             );
         }
     }
@@ -97,11 +301,22 @@ fn profile_name(name: &OsStr) -> bool {
 }
 
 impl Rule {
+    pub fn recursive(&self) -> bool {
+        match self.action {
+            Action::Usage => true,
+            Action::CacheFiles => self.layout.is_some_and(Layout::recursive),
+            Action::OldTemp | Action::Installers => false,
+        }
+    }
+
     pub fn locations(
         &self,
         volumes: &[Volume],
         selected: &HashSet<String>,
     ) -> io::Result<Vec<Location>> {
+        if matches!(self.anchor, Folder::Discovered) {
+            return Ok(Vec::new());
+        }
         if matches!(self.anchor, Folder::VolumeRoot) {
             return Ok(volumes
                 .iter()
@@ -152,14 +367,17 @@ impl Rule {
                 .iter()
                 .any(|ending| extension.eq_ignore_ascii_case(ending)),
             Action::OldTemp => extension.eq_ignore_ascii_case("tmp") && ordinary && old(stamp, now),
-            Action::ChromeHttpCache => {
+            Action::CacheFiles => {
                 ordinary
-                    && file
-                        .file_name()
-                        .and_then(OsStr::to_str)
-                        .is_some_and(chrome_blockfile_name)
+                    && self
+                        .layout
+                        .is_some_and(|layout| layout.matches_file(file))
             }
         }
+    }
+
+    pub fn running_block_reason(&self, root: &Location) -> Option<&'static str> {
+        self.layout?.running_block_reason(root)
     }
 
     pub fn block_reason(&self, root: &Location, volumes: &[Volume]) -> Option<String> {
@@ -172,43 +390,16 @@ impl Rule {
         {
             return Some("filesystem_not_verified".into());
         }
-        if self.action == Action::ChromeHttpCache {
-            let majors = windows::installed_chrome_majors();
-            if majors.is_empty()
-                || majors
-                    .iter()
-                    .any(|major| Some(*major) != self.verified_major)
-            {
-                return Some("chrome_version_not_verified".into());
+        if let Some(layout) = self.layout {
+            if !layout.verify_root(root, volumes) {
+                return Some("cache_layout_not_verified".into());
             }
-            if !["index", "data_0"].into_iter().all(|name| {
-                fs::symlink_metadata(root.native().join(name)).is_ok_and(|meta| {
-                    let stamp = Stamp::from(&meta);
-                    meta.is_file() && stamp.attributes & windows::SKIP_ATTRIBUTES == 0
-                })
-            }) {
-                return Some("chrome_cache_layout_not_verified".into());
-            }
-            match windows::process_running("chrome.exe") {
-                Ok(true) => return Some("chrome_running".into()),
-                Err(_) => return Some("chrome_process_state_unavailable".into()),
-                Ok(false) => {}
+            if let Some(reason) = layout.running_block_reason(root) {
+                return Some(reason.into());
             }
         }
         None
     }
-}
-
-pub fn chrome_blockfile_name(name: &str) -> bool {
-    name == "index"
-        || name.strip_prefix("data_").is_some_and(|digits| {
-            !digits.is_empty()
-                && digits.len() <= 3
-                && digits.bytes().all(|byte| byte.is_ascii_digit())
-        })
-        || name.strip_prefix("f_").is_some_and(|digits| {
-            digits.len() == 6 && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
 }
 
 pub fn old(stamp: Stamp, now: u64) -> bool {
@@ -222,4 +413,65 @@ pub fn windows_time_now() -> u64 {
         .unwrap_or_default();
     (duration.as_secs() + WINDOWS_UNIX_OFFSET) * TICKS_PER_SECOND
         + u64::from(duration.subsec_nanos()) / 100
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_rejects_mismatched_discovered_and_fixed_anchor_layouts() {
+        let loaded = load().unwrap();
+        assert_eq!(
+            loaded
+                .iter()
+                .filter(|rule| matches!(rule.anchor, Folder::Discovered))
+                .count(),
+            8
+        );
+
+        let discovered_without_layout = r#"
+[[rules]]
+id = "bad.discovered"
+label = "Bad"
+anchor = "discovered"
+action = "cache_files"
+note = "missing layout"
+"#;
+        assert!(parse(discovered_without_layout).is_err());
+
+        let discovered_wrong_action = r#"
+[[rules]]
+id = "bad.discovered_action"
+label = "Bad"
+anchor = "discovered"
+layout = "npm_cacache"
+action = "usage"
+note = "wrong action"
+"#;
+        assert!(parse(discovered_wrong_action).is_err());
+
+        let fixed_with_layout = r#"
+[[rules]]
+id = "bad.fixed_layout"
+label = "Bad"
+anchor = "local_app_data"
+path = "Temp"
+layout = "crash_dumps"
+action = "old_temp"
+note = "fixed anchor must not have layout"
+"#;
+        assert!(parse(fixed_with_layout).is_err());
+
+        let fixed_with_cache_files = r#"
+[[rules]]
+id = "bad.fixed_action"
+label = "Bad"
+anchor = "local_app_data"
+path = "CrashDumps"
+action = "cache_files"
+note = "fixed anchor must not use cache_files"
+"#;
+        assert!(parse(fixed_with_cache_files).is_err());
+    }
 }

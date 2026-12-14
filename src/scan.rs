@@ -400,7 +400,7 @@ pub fn run(options: Options, cancel: &AtomicBool) -> Result<Report> {
                 let checked = verified_root.and_then(|()| {
                     walk(
                         &root,
-                        rule.action.recursive(),
+                        rule.recursive(),
                         0,
                         &control,
                         None,

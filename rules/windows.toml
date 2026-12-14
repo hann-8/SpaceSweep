@@ -12,9 +12,8 @@ label = "Chrome 网页磁盘缓存"
 anchor = "local_app_data"
 path = "Google/Chrome/User Data"
 profiles = true
-action = "chrome_http_cache"
-verified_major = 157
-note = "仅 Chrome 157 的默认用户数据位置、已验证的网页磁盘缓存布局。请先正常退出 Chrome，页面资源会按需重新下载。"
+action = "usage"
+note = "浏览器的网页磁盘缓存用量。"
 
 [[rules]]
 id = "edge.http_cache"
@@ -24,6 +23,70 @@ path = "Microsoft/Edge/User Data"
 profiles = true
 action = "usage"
 note = "浏览器的网页磁盘缓存用量。"
+
+[[rules]]
+id = "cache.chromium_disk"
+label = "Chromium 网页磁盘缓存"
+anchor = "discovered"
+layout = "chromium_disk_cache"
+action = "cache_files"
+note = "按 Chromium 磁盘缓存格式核验的网页资源缓存。应用需先退出，页面资源会按需重新下载。"
+
+[[rules]]
+id = "cache.chromium_code"
+label = "Chromium 网页代码缓存"
+anchor = "discovered"
+layout = "chromium_code_cache"
+action = "cache_files"
+note = "按 Chromium 代码缓存格式核验的编译脚本缓存。应用需先退出，再次打开时可能重新编译。"
+
+[[rules]]
+id = "cache.chromium_components"
+label = "Chromium 组件更新缓存"
+anchor = "discovered"
+layout = "crx_cache"
+action = "cache_files"
+note = "浏览器用户数据根目录下的组件更新包及索引。应用需先退出，组件更新时可能重新下载。"
+
+[[rules]]
+id = "cache.firefox"
+label = "Firefox 网页磁盘缓存"
+anchor = "discovered"
+layout = "firefox_cache2"
+action = "cache_files"
+note = "按 Firefox cache2 格式核验的网页资源缓存。Firefox 需先退出，资源可按需重新下载。"
+
+[[rules]]
+id = "cache.npm"
+label = "npm 软件包下载缓存"
+anchor = "discovered"
+layout = "npm_cacache"
+action = "cache_files"
+note = "按 _cacache 格式核验的软件包缓存。下次安装可能重新下载，离线安装可能受影响。"
+
+[[rules]]
+id = "cache.pip"
+label = "pip 下载和构建缓存"
+anchor = "discovered"
+layout = "pip_cache"
+action = "cache_files"
+note = "pip 缓存目录中的 HTTP 响应或 wheel 缓存。下次安装可能重新下载或构建。"
+
+[[rules]]
+id = "windows.crash_dumps"
+label = "应用崩溃转储"
+anchor = "discovered"
+layout = "crash_dumps"
+action = "cache_files"
+note = "当前用户 CrashDumps 目录顶层的 .dmp 崩溃转储。清理后无法用于排查对应崩溃。"
+
+[[rules]]
+id = "windows.thumbnails"
+label = "Windows 缩略图缓存"
+anchor = "discovered"
+layout = "thumbcache"
+action = "cache_files"
+note = "资源管理器目录顶层的 thumbcache_*.db 缩略图缓存（不含 iconcache）。浏览文件时会重建。"
 
 [[rules]]
 id = "wechat.documents_new"

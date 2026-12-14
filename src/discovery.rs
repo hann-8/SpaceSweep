@@ -267,7 +267,7 @@ pub fn extension(file: &Path) -> &str {
         .unwrap_or_default()
 }
 
-fn layout_marker(root: &Path, name: &str, directory: bool) -> bool {
+pub(crate) fn layout_marker(root: &Path, name: &str, directory: bool) -> bool {
     fs::symlink_metadata(root.join(name)).is_ok_and(|meta| {
         let expected_type = if directory {
             meta.is_dir()

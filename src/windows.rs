@@ -13,8 +13,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Globalization::CompareStringOrdinal;
 use windows_sys::Win32::Storage::FileSystem::{
     FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW,
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, GetVolumeInformationW,
-    GetVolumePathNamesForVolumeNameW, VS_FIXEDFILEINFO, VerQueryValueW,
+    GetVolumeInformationW, GetVolumePathNamesForVolumeNameW,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -264,49 +263,6 @@ pub fn process_running(executable: &str) -> io::Result<bool> {
     }
 }
 
-fn executable_major(path: &Path) -> io::Result<u32> {
-    let path = wide(path)?;
-    let mut handle = 0;
-    let size = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), &mut handle) };
-    if size == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut data = vec![0u32; (size as usize).div_ceil(4)];
-    if unsafe { GetFileVersionInfoW(path.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let root = [b'\\' as u16, 0];
-    let mut value = null_mut();
-    let mut length = 0;
-    let ok =
-        unsafe { VerQueryValueW(data.as_ptr().cast(), root.as_ptr(), &mut value, &mut length) };
-    if ok == 0 || value.is_null() || (length as usize) < size_of::<VS_FIXEDFILEINFO>() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid executable version",
-        ));
-    }
-    let info = unsafe { value.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
-    Ok(info.dwProductVersionMS >> 16)
-}
-
-pub fn installed_chrome_majors() -> Vec<u32> {
-    [
-        Folder::ProgramFiles,
-        Folder::ProgramFilesX86,
-        Folder::LocalAppData,
-    ]
-    .into_iter()
-    .filter_map(|folder| {
-        let path = folder
-            .known()
-            .ok()?
-            .join("Google/Chrome/Application/chrome.exe");
-        executable_major(&path).ok()
-    })
-    .collect()
-}
-
 struct RegistryKey(HKEY);
 
 impl Drop for RegistryKey {
@@ -481,6 +437,7 @@ pub enum Folder {
     ProgramData,
     Windows,
     VolumeRoot,
+    Discovered,
 }
 
 impl Folder {
@@ -494,10 +451,10 @@ impl Folder {
             Self::ProgramFilesX86 => &FOLDERID_ProgramFilesX86,
             Self::ProgramData => &FOLDERID_ProgramData,
             Self::Windows => &FOLDERID_Windows,
-            Self::VolumeRoot => {
+            Self::VolumeRoot | Self::Discovered => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "volume root is not a known folder",
+                    "anchor is not a known folder",
                 ));
             }
         };
