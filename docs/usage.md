@@ -22,14 +22,14 @@
 .\target\release\spacesweep.exe scan --volume E: --deep --max-seconds 20
 ```
 
-`--discover --deep` 逐盘查回收站、常见系统垃圾和临时产物，同时在目录遍历中识别通用缓存布局和散落的转储。Winapp2 路径清单补充应用缓存、日志和崩溃记录线索。输出 `discovery.findings`，包含盘、路径、类别、条目数、大小、依据和 `review_level`。指定目录分析也会识别范围内的通用布局。`elapsed_ms` 记录整轮用时，`discovery.quick_elapsed_ms` 记录深查前的已知来源阶段。 [跨机应用发现](application-rules.md#跨机应用发现)
+`--discover --deep` 逐盘查回收站、常见系统垃圾和临时产物，同时在目录遍历中识别通用缓存布局和散落的转储。Winapp2 路径清单补充应用缓存、日志和崩溃记录线索。输出 `discovery.findings`，包含盘、路径、类别、条目数、大小、依据和 `review_level`。指定目录分析也会识别范围内的通用布局。`elapsed_ms` 记录整轮用时，`discovery.quick_elapsed_ms` 记录深查前的已知来源阶段，`discovery.attach_elapsed_ms` 记录为已发现缓存核验根目录并附加清理候选的耗时。 [跨机应用发现](application-rules.md#跨机应用发现)
 
-实际扫描范围见各盘 `analysis` 和 `discovery.checks`。目录分析按文件属性统计。`--max-seconds` 可限制一轮扫描，达到时限时输出已检查范围，`stop_reason` 为 `time_limit`。目录排行按已读文件的逻辑大小汇总，有未读范围或跳过项时显示部分覆盖。实际删除试点覆盖当前用户的旧临时文件和已验证的 Chrome 网页磁盘缓存。 [已覆盖的规则](application-rules.md)
+实际扫描范围见各盘 `analysis` 和 `discovery.checks`。目录分析按文件属性统计。`--max-seconds` 可限制一轮扫描，达到时限时输出已检查范围，`stop_reason` 为 `time_limit`。目录排行按已读文件的逻辑大小汇总，有未读范围或跳过项时显示部分覆盖。实际清理覆盖当前用户旧临时文件，以及按格式和运行状态核验通过的 Chromium 磁盘/代码/组件更新缓存、Firefox `cache2`、npm `_cacache`、pip 缓存、`CrashDumps` 和 `thumbcache_*.db`。 [已覆盖的规则](application-rules.md)
 
 有可预览项时，扫描返回 `scan_id`。将它填入预览命令。预览可按审核组、规则、盘或准确路径筛选，也可重复传入多个 `--scan`。
 
 ```powershell
-.\target\release\spacesweep.exe plan --scan '<scan_id>' --exclude-rule chrome.http_cache
+.\target\release\spacesweep.exe plan --scan '<scan_id>' --exclude-rule cache.chromium_disk
 .\target\release\spacesweep.exe plan --scan '<scan_id>' --include-group '<feature.id>' --exclude-group '<purpose.id>'
 ```
 
@@ -41,17 +41,17 @@
 .\target\release\spacesweep.exe apply '<plan_id>'
 ```
 
-执行结果给出成功、跳过、失败、待释放和各盘净变化。默认状态与明细在当前用户 LocalAppData 下的 `SpaceSweep`。Windows 把默认目录重定向到应用的 LocalCache 时，返回解析后的实际位置。亦可用 `--state-dir <现有本机目录>`，整个流程使用同一目录。 [Windows 应用数据重定向](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes#file-system)
+执行结果给出删除文件数、删后确认消失数（`verified_absent_files`）、移除的空子目录数（`removed_directories`）、各根目录剩余汇总（`remaining_in_roots`）、跳过/失败/待释放计数以及各盘净变化；本机收据逐行记录文件和目录处理结果。默认状态与明细在当前用户 LocalAppData 下的 `SpaceSweep`。Windows 把默认目录重定向到应用的 LocalCache 时，返回解析后的实际位置。亦可用 `--state-dir <现有本机目录>`，整个流程使用同一目录。 [Windows 应用数据重定向](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes#file-system)
 
 ## 阅读结果
 
 - **红色 · 确认可删** (`confirmed`) 表示符合已验证的旧临时文件规则，文件当前状态通过复核，清理对正常使用无已知影响。
 - **黄色 · 需要审核** (`needs_review`) 表示文件用途已识别，清理前要确认缓存重建代价、回收站恢复需求、诊断需求或当前状态。
 - **绿色 · 疑似垃圾** (`suspected`) 表示有残留线索，需进一步确定来源或用途。
-- 扫描的 `matching_logical_bytes` 是匹配规则的文件长度。通过当前执行前置条件的数量为 `eligible_files`。Chrome 正在运行时仍可看到占用和阻塞原因。
-- 预览的 `allocated_bytes` 用于估算影响。系统条目、个人资料和待应用内处理项有各自的边界。
-- 执行后优先看 `deleted_files`、`outcomes`、各盘的 `available_change_bytes` 和本机 `receipt_file`。卷净变化包括同期的系统活动。 [卷容量接口](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdiskfreespaceexw)
-- 扫描和清理分别用各自的 `elapsed_ms` 记录 Rust 引擎用时。清理计时包括计划复核、删除、容量复测和写收据。命令总用时还包括进程启动和输出处理。
+- 扫描的 `matching_logical_bytes` 是匹配规则的文件长度；发现项的 `preview.files` 与 `preview.blocked_by` 反映当前通过核验的可预览数量或阻塞原因（如 `app_running`、`in_use_by_explorer`、`firefox_running`）。
+- 预览阶段以删除权限只读探针过滤占用文件（记入 `not_included.in_use`），`allocated_bytes` 用于估算影响；`blocked_roots` 按原因统计未纳入的受阻根目录，`prune_empty_directories` 标明执行后会清理缓存根目录内清空的空子目录。系统条目、个人资料和待应用内处理项有各自的边界。
+- 执行后优先看 `deleted_files`、`verified_absent_files`、`removed_directories`、`remaining_in_roots`、`outcomes`、各盘的 `available_change_bytes` 和本机 `receipt_file`。卷净变化包括同期的系统活动。 [卷容量接口](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdiskfreespaceexw)
+- 扫描和清理分别用各自的 `elapsed_ms` 记录 Rust 引擎用时。清理计时包括计划复核、文件删除、空子目录收尾、删后核对、容量复测和写收据。命令总用时还包括进程启动和输出处理。
 
 ## 本地可视化报告
 

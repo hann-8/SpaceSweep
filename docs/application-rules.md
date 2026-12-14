@@ -56,7 +56,21 @@
 
 下表按真实应用用途给出进一步定位和处理方向。报告以本机版本和路径的实际发现为准。
 
-当前可执行规则随二进制嵌入 `rules/windows.toml`。旧临时文件首版限于当前用户 LocalAppData 的 `Temp` 顶层普通 `.tmp` 文件。Chrome 规则限于 157 主版本的默认配置位置，要求检测到已验证的块文件布局且 Chrome 已退出。只匹配 `Cache/Cache_Data` 里的 `index`、`data_数字` 和 `f_六位十六进制` 普通文件。用实际 Chrome 的隔离配置验证了布局、清除后重建和样本 Cookie 保留。Edge、聊天数据和安装包按发现项展示。 [Chromium 块文件实现](https://chromium.googlesource.com/chromium/chromium/+/HEAD/net/disk_cache/blockfile/backend_worker_v3.cc)
+当前可执行规则随二进制嵌入 `rules/windows.toml`，删除资格由**缓存格式核验 + 运行状态检查 + 逐文件句柄复核**决定（不再限定单一浏览器主版本号）。Chromium 磁盘缓存、Chromium 代码缓存、CRX 组件更新缓存、Firefox `cache2`、npm `_cacache` 与 pip 缓存的目录布局和索引格式多年稳定，且目录内仅存放可重建的缓存数据；`CrashDumps` 与 `thumbcache_*.db` 限定为当前用户标准 `LocalAppData` 下的精确路径和文件名模式。
+
+| 规则 id | 定位与格式核验 | 可删范围 | 运行中阻止条件 |
+| --- | --- | --- | --- |
+| `windows.old_temp` | 当前用户 `LocalAppData\Temp`（固定锚点） | 顶层创建和修改均超过 7 天的普通 `.tmp` | 非 NTFS 卷 |
+| `cache.chromium_disk` | `discovered`，`Cache/Cache_Data` 或 `Cache` 且含 `index` 与 `data_0`/`index-dir` | 递归所有普通文件 | 祖先 1–4 级存在 `lockfile`，或 `index`/`data_0..3` 被占用 |
+| `cache.chromium_code` | `discovered`，`Code Cache` 且 `js`/`wasm` 下含 Chromium 索引 | 递归所有普通文件 | 祖先 1–3 级存在 `lockfile` |
+| `cache.chromium_components` | `discovered`，`component_crx_cache` 且父目录含 `Local State` | 顶层 64 位十六进制包文件及 `metadata.json` | 父目录存在 `lockfile` |
+| `cache.firefox` | `discovered`，`cache2` 且含 `entries` 及 `index`/`index.log` | 递归所有普通文件 | `firefox.exe` 运行中或进程状态不可得 |
+| `cache.npm` | `discovered`，`_cacache` 且含 `content-v2` 与 `index-v5` | 递归所有普通文件 | 无（单文件共享冲突在预览和执行时跳过） |
+| `cache.pip` | `discovered`，`pip/Cache/{http-v2,http,wheels}` | 递归所有普通文件 | 无 |
+| `windows.crash_dumps` | `discovered`，等于当前用户 `LocalAppData\CrashDumps` | 顶层 `.dmp` | 无 |
+| `windows.thumbnails` | `discovered`，等于当前用户 `LocalAppData\Microsoft\Windows\Explorer` | 顶层 `thumbcache_*.db`（不含 `iconcache`） | `thumbcache_idx.db` 被资源管理器占用（`in_use_by_explorer`） |
+
+所有可执行规则均要求目标位于 NTFS 卷，且预览与执行阶段逐项通过 `checked_file.rs` 句柄复核（拒绝重解析点、多硬链接和保护属性）。现有 `chrome.http_cache`、`edge.http_cache` 保留为 `usage` 用量规则用于定位和报告，删除由 `cache.chromium_disk` 统一覆盖。 [Chromium 块文件实现](https://chromium.googlesource.com/chromium/chromium/+/HEAD/net/disk_cache/blockfile/backend_worker_v3.cc)
 
 | 软件举例 | 优先检查与处理方向 |
 | --- | --- |

@@ -65,3 +65,37 @@ C、D、E 三盘在同一条 `--discover --deep` 命令下复跑。去除项目�
 直接 `Scan` 及带 `--progress` 的 `Scan` 均遍历了 C、D、E 的可访问目录。两次引擎用时分别为 12.077 和 12.695 秒，报告标明跳过项，各有 27 组 Winapp2 路径线索。第二次列出的带进度用例与前一版深查按类别和路径比对，原有分组均可见。通用布局由逐盘遍历识别，避免额外再扫描一遍应用数据和安装目录。
 
 14 项 Rust 测试通过，其中自定义目录样本验证 Chromium 缓存、Firefox `cache2` 和 npm `_cacache` 可由结构识别。 [跨机应用发现](application-rules.md#跨机应用发现)
+
+## 可清理缓存按格式核验复测
+
+2026-12-15 在同一台 Windows 11 电脑上，对比本阶段改动前后运行 `.\scripts\spacesweep.ps1 Scan -Arguments @('--progress')`（三盘 C、D、E 默认深查）与全量 `Plan`（仅只读预览，未执行 `Apply`）。
+
+| 指标 | 改动前 | 改动后 |
+| --- | ---: | ---: |
+| 黄色发现组数 / 文件数 | 436 组 / 64,399 项 | 436 组 / 64,385 项 |
+| 黄色发现体积（逻辑） | 14,020.92 MiB（13.69 GiB） | 14,020.42 MiB（13.69 GiB） |
+| 预览可清条目数 | 0 项 | 53,344 项 |
+| 预览可清体积（逻辑 / 分配） | 0 B（0%） | 10,572.96 MiB / 10,650.08 MiB（10.33 GiB / 10.40 GiB，占黄色 75.4%） |
+| 扫描总用时 (`elapsed_ms`) | 55,865 ms（冷缓存首跑） | 9,988 ms（热缓存复跑） |
+| 已知来源阶段 (`quick_elapsed_ms`) | 1,680 ms | 470 ms |
+| 附加候选阶段 (`attach_elapsed_ms`) | — | 602 ms |
+
+全量预览按规则分布（含 C 盘 52,319 项 / 10,146.85 MiB、D 盘 798 项 / 376.77 MiB、E 盘 227 项 / 49.34 MiB；`not_included` 仅 21 项 `access_denied`）：
+
+| 规则 id | 预览分组 | 文件数 | 逻辑大小 | 预计分配量 |
+| --- | ---: | ---: | ---: | ---: |
+| `cache.chromium_disk` | 114 | 23,296 | 6,323.16 MiB | 6,366.86 MiB |
+| `cache.chromium_code` | 101 | 27,717 | 2,292.28 MiB | 2,319.80 MiB |
+| `cache.npm` | 1 | 1,439 | 963.61 MiB | 967.23 MiB |
+| `cache.pip` | 2 | 854 | 434.54 MiB | 436.39 MiB |
+| `windows.crash_dumps` | 1 | 10 | 359.30 MiB | 359.33 MiB |
+| `cache.chromium_components` | 1 | 28 | 200.06 MiB | 200.47 MiB |
+
+被阻止的根目录共 33 处（`blocked_roots`）：
+
+| 阻塞原因 | 根目录数 | 涉及范围与体积 |
+| --- | ---: | --- |
+| `app_running` | 32 | 运行中的 Chrome、Antigravity、Codex、Windows Client.CBS、NVIDIA、ccswitch 磁盘与代码缓存，共约 2,015.8 MiB |
+| `in_use_by_explorer` | 1 | 资源管理器占用 `thumbcache_idx.db`，对应 `Windows 缩略图缓存` 15 个文件、1,217.55 MiB |
+
+20 项 Rust 发行版测试通过，覆盖规则校验、Chromium 缓存与邻近资料隔离、`lockfile` 阻塞、`Code Cache` 空子目录收尾、计划后新增文件保留、根目录被替换为联接点跳过、以及预览阶段排除占用文件与硬链接。
