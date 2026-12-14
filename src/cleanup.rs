@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::checked_file::{CheckedFile, Identity, is_busy};
 use crate::review::{Node, Review};
-use crate::rules::{self, Action, RULES_TEXT, Rule};
+use crate::rules::{self, RULES_TEXT, Rule};
 use crate::scan::{Candidate, Report};
 use crate::store::{Store, digest};
-use crate::windows::{self, Location, Volume};
+use crate::windows::{self, Folder, Location, Volume};
 
 #[derive(Deserialize, Serialize)]
 struct Snapshot {
@@ -35,12 +35,28 @@ struct ReviewTarget {
     root: Location,
 }
 
+fn same_location(a: &Location, b: &Location) -> bool {
+    a.volume == b.volume
+        && windows::relative_to(&a.relative, &b.relative)
+            .is_some_and(|suffix| suffix.as_os_str().is_empty())
+}
+
+fn within_root(location: &Location, root: &Location, recursive: bool) -> bool {
+    if location.volume != root.volume {
+        return false;
+    }
+    let Some(relative) = windows::relative_to(&location.relative, &root.relative) else {
+        return false;
+    };
+    let depth = relative.components().count();
+    if recursive { depth >= 1 } else { depth == 1 }
+}
+
 impl ReviewTarget {
-    fn contains(&self, candidate: &Candidate) -> bool {
+    fn contains(&self, candidate: &Candidate, recursive: bool) -> bool {
         self.rule_id == candidate.rule_id
-            && self.root.volume == candidate.location.volume
-            && windows::relative_to(&candidate.location.relative, &self.root.relative)
-                .is_some_and(|relative| relative.components().count() == 1)
+            && same_location(&self.root, &candidate.root)
+            && within_root(&candidate.location, &self.root, recursive)
     }
 }
 
@@ -50,7 +66,7 @@ struct Plan {
     items: Vec<PlanItem>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct PlanItem {
     candidate: Candidate,
     identity: Identity,
@@ -58,41 +74,81 @@ struct PlanItem {
     allocated_bytes: u64,
 }
 
-struct ReadyRule {
-    rule: Rule,
-    roots: Vec<Location>,
+struct ReadyRules {
+    rules: HashMap<String, Rule>,
+    fixed_roots: HashMap<String, Vec<Location>>,
+    checked: HashMap<(String, Location), std::result::Result<(), String>>,
 }
 
-fn ready_rules(volumes: &[Volume]) -> Result<HashMap<String, ReadyRule>> {
-    let mut ready = HashMap::new();
-    for rule in rules::load()?.into_iter().filter(|r| r.action.can_delete()) {
-        let roots = rule
-            .locations(volumes, &HashSet::new())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|root| {
-                windows::check_directory(root).is_ok() && rule.block_reason(root, volumes).is_none()
-            })
-            .collect();
-        ready.insert(rule.id.clone(), ReadyRule { rule, roots });
+impl ReadyRules {
+    fn new(volumes: &[Volume]) -> Result<Self> {
+        let mut rules = HashMap::new();
+        let mut fixed_roots = HashMap::new();
+        for rule in rules::load()?.into_iter().filter(|r| r.action.can_delete()) {
+            if !matches!(rule.anchor, Folder::Discovered) {
+                let roots = rule.locations(volumes, &HashSet::new()).unwrap_or_default();
+                fixed_roots.insert(rule.id.clone(), roots);
+            }
+            rules.insert(rule.id.clone(), rule);
+        }
+        Ok(Self {
+            rules,
+            fixed_roots,
+            checked: HashMap::new(),
+        })
     }
-    Ok(ready)
+
+    fn rule(&self, rule_id: &str) -> Option<&Rule> {
+        self.rules.get(rule_id)
+    }
+
+    fn check_root(
+        &mut self,
+        rule_id: &str,
+        root: &Location,
+        volumes: &[Volume],
+    ) -> std::result::Result<&Rule, String> {
+        let Some(rule) = self.rules.get(rule_id) else {
+            return Err("rule_not_ready".into());
+        };
+        let key = (rule_id.to_owned(), root.clone());
+        if !self.checked.contains_key(&key) {
+            let status = if let Err(error) = windows::check_directory(root) {
+                Err(open_reason(&error).to_owned())
+            } else if !matches!(rule.anchor, Folder::Discovered)
+                && !self.fixed_roots.get(rule_id).is_some_and(|allowed| {
+                    allowed.iter().any(|known| same_location(known, root))
+                })
+            {
+                Err("rule_not_ready".into())
+            } else if let Some(reason) = rule.block_reason(root, volumes) {
+                Err(reason)
+            } else {
+                Ok(())
+            };
+            self.checked.insert(key.clone(), status);
+        }
+        match &self.checked[&key] {
+            Ok(()) => Ok(&self.rules[rule_id]),
+            Err(reason) => Err(reason.clone()),
+        }
+    }
 }
 
 fn eligible<'a>(
     candidate: &Candidate,
-    ready: &'a HashMap<String, ReadyRule>,
+    ready: &'a mut ReadyRules,
+    volumes: &[Volume],
     now: u64,
-) -> Option<&'a Rule> {
-    let ready = ready.get(&candidate.rule_id)?;
-    let location = &candidate.location;
-    let in_approved_root = ready.roots.iter().any(|root| {
-        root.volume == location.volume
-            && windows::relative_to(&location.relative, &root.relative)
-                .is_some_and(|relative| relative.components().count() == 1)
-    });
-    (in_approved_root && ready.rule.matches(&location.relative, candidate.stamp, now))
-        .then_some(&ready.rule)
+) -> std::result::Result<&'a Rule, String> {
+    let rule = ready.check_root(&candidate.rule_id, &candidate.root, volumes)?;
+    if !within_root(&candidate.location, &candidate.root, rule.recursive()) {
+        return Err("rule_not_ready".into());
+    }
+    if !rule.matches(&candidate.location.relative, candidate.stamp, now) {
+        return Err("rule_not_ready".into());
+    }
+    Ok(rule)
 }
 
 pub fn save_scan(store: &Store, report: &mut Report) -> Result<()> {
@@ -189,15 +245,15 @@ fn review_exclusion(
 
 pub fn plan(store: &Store, selections: Selections, cancel: &AtomicBool) -> Result<Preview> {
     let volumes = windows::volumes()?;
-    let ready = ready_rules(&volumes)?;
-    build_preview(store, selections, &volumes, &ready, cancel)
+    let mut ready = ReadyRules::new(&volumes)?;
+    build_preview(store, selections, &volumes, &mut ready, cancel)
 }
 
 fn build_preview(
     store: &Store,
     selections: Selections,
     volumes: &[Volume],
-    ready: &HashMap<String, ReadyRule>,
+    ready: &mut ReadyRules,
     cancel: &AtomicBool,
 ) -> Result<Preview> {
     let rule_digest = digest(RULES_TEXT.as_bytes());
@@ -213,12 +269,16 @@ fn build_preview(
     let exclude_groups = resolve_groups(&selections.exclude_group, &review_groups)?;
     let targets: Vec<_> = review_groups
         .iter()
-        .filter_map(|group| Some((group.target.as_ref()?, &group.review)))
+        .filter_map(|group| {
+            let target = group.target.as_ref()?;
+            let recursive = ready.rule(&target.rule_id).is_some_and(Rule::recursive);
+            Some((target, recursive, &group.review))
+        })
         .collect();
     let review_for = |candidate: &Candidate| {
-        targets
-            .iter()
-            .find_map(|(target, review)| target.contains(candidate).then_some(*review))
+        targets.iter().find_map(|(target, recursive, review)| {
+            target.contains(candidate, *recursive).then_some(*review)
+        })
     };
     let mut excluded_volumes = HashSet::new();
     for input in selections.exclude_volume {
@@ -267,7 +327,7 @@ fn build_preview(
         let item = match prepare_item(candidate, ready, volumes, now) {
             Ok(item) => item,
             Err(reason) => {
-                count(&mut not_included, reason);
+                count(&mut not_included, &reason);
                 continue;
             }
         };
@@ -296,7 +356,7 @@ fn build_preview(
             .iter()
             .find(|v| v.id == candidate.location.volume)
             .unwrap();
-        let rule = &ready[&candidate.rule_id].rule;
+        let rule = ready.rule(&candidate.rule_id).unwrap();
         let review = review_for(candidate);
         let group = groups
             .entry((
@@ -355,16 +415,15 @@ fn open_reason(error: &io::Error) -> &'static str {
 
 fn prepare_item(
     candidate: Candidate,
-    ready: &HashMap<String, ReadyRule>,
+    ready: &mut ReadyRules,
     volumes: &[Volume],
     now: u64,
-) -> std::result::Result<PlanItem, &'static str> {
-    if eligible(&candidate, ready, now).is_none() {
-        return Err("rule_not_ready");
-    }
-    let handle = CheckedFile::open(&candidate.location, false).map_err(|e| open_reason(&e))?;
+) -> std::result::Result<PlanItem, String> {
+    eligible(&candidate, ready, volumes, now)?;
+    let handle =
+        CheckedFile::open(&candidate.location, false).map_err(|e| open_reason(&e).to_owned())?;
     if handle.stamp != candidate.stamp {
-        return Err("changed_since_scan");
+        return Err("changed_since_scan".into());
     }
     Ok(PlanItem {
         path: windows::view(&candidate.location, volumes),
@@ -377,21 +436,24 @@ fn prepare_item(
 #[derive(Debug, Serialize)]
 struct Outcome {
     status: &'static str,
-    reason: &'static str,
+    reason: String,
     os_error: Option<String>,
 }
 
 impl Outcome {
-    fn skip(reason: &'static str) -> Self {
+    fn skip(reason: impl Into<String>) -> Self {
         Self {
             status: "skipped",
-            reason,
+            reason: reason.into(),
             os_error: None,
         }
     }
 }
 
-fn perform(item: &PlanItem, _rule: &Rule) -> Outcome {
+fn perform(item: &PlanItem, rule: &Rule) -> Outcome {
+    if let Some(reason) = rule.running_block_reason(&item.candidate.root) {
+        return Outcome::skip(reason);
+    }
     let location = &item.candidate.location;
     let handle = match CheckedFile::open(location, true) {
         Ok(handle) => handle,
@@ -412,20 +474,20 @@ fn perform(item: &PlanItem, _rule: &Rule) -> Outcome {
             if removed {
                 Outcome {
                     status: "deleted",
-                    reason: "deleted",
+                    reason: "deleted".into(),
                     os_error: None,
                 }
             } else {
                 Outcome {
                     status: "submitted",
-                    reason: "deletion_pending_or_path_reused",
+                    reason: "deletion_pending_or_path_reused".into(),
                     os_error: None,
                 }
             }
         }
         Err(error) => Outcome {
             status: "failed",
-            reason: "delete_failed",
+            reason: "delete_failed".into(),
             os_error: Some(error.to_string()),
         },
     }
@@ -470,8 +532,8 @@ pub fn apply(store: &Store, plan_id: String, cancel: &AtomicBool) -> Result<Appl
         "rules changed; create a new preview"
     );
     let volumes = windows::volumes()?;
-    let ready = ready_rules(&volumes)?;
-    let mut report = run_plan(store, plan_id, plan, &volumes, &ready, cancel)?;
+    let mut ready = ReadyRules::new(&volumes)?;
+    let mut report = run_plan(store, plan_id, plan, &volumes, &mut ready, cancel)?;
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(report)
 }
@@ -488,7 +550,7 @@ fn run_plan(
     plan_id: String,
     plan: Plan,
     volumes: &[Volume],
-    ready: &HashMap<String, ReadyRule>,
+    ready: &mut ReadyRules,
     cancel: &AtomicBool,
 ) -> Result<ApplyReport> {
     let (mut receipt, receipt_file) = store.receipt()?;
@@ -527,9 +589,9 @@ fn run_plan(
             report.cancelled = true;
             break;
         }
-        let outcome = match eligible(&item.candidate, ready, now) {
-            Some(rule) => perform(item, rule),
-            None => Outcome::skip("rule_not_ready"),
+        let outcome = match eligible(&item.candidate, ready, volumes, now) {
+            Ok(rule) => perform(item, rule),
+            Err(reason) => Outcome::skip(reason),
         };
         match outcome.status {
             "deleted" => {
@@ -543,7 +605,7 @@ fn run_plan(
             _ => report.failed_files += 1,
         }
         report.unattempted_files -= 1;
-        count(&mut report.outcomes, outcome.reason);
+        count(&mut report.outcomes, &outcome.reason);
         let entry = serde_json::json!({
             "path": item.path,
             "rule_id": item.candidate.rule_id,
@@ -577,6 +639,17 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, SystemTime};
 
+    use crate::rules::Action;
+
+    fn test_ready(rule: Rule, roots: Vec<Location>) -> ReadyRules {
+        let id = rule.id.clone();
+        ReadyRules {
+            rules: HashMap::from([(id.clone(), rule)]),
+            fixed_roots: HashMap::from([(id, roots)]),
+            checked: HashMap::new(),
+        }
+    }
+
     fn write_old(path: &Path, value: &[u8], stamp: SystemTime) {
         let mut file = fs::File::create(path).unwrap();
         file.write_all(value).unwrap();
@@ -589,6 +662,7 @@ mod tests {
         let stamp = windows::Stamp::from(&fs::symlink_metadata(location.native()).unwrap());
         Candidate {
             rule_id: rule.id.clone(),
+            root: root.clone(),
             location,
             stamp,
         }
@@ -646,7 +720,7 @@ mod tests {
             review_groups,
         };
         let (scan, _) = store.write("scan", &snapshot).unwrap();
-        let ready = HashMap::from([(rule.id.clone(), ReadyRule { rule, roots })]);
+        let mut ready = test_ready(rule, roots);
         let preview = build_preview(
             &store,
             Selections {
@@ -658,7 +732,7 @@ mod tests {
                 exclude_file: Vec::new(),
             },
             &volumes,
-            &ready,
+            &mut ready,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -686,13 +760,7 @@ mod tests {
             .into_iter()
             .find(|r| r.action == Action::OldTemp)
             .unwrap();
-        let ready = HashMap::from([(
-            rule.id.clone(),
-            ReadyRule {
-                rule: rule.clone(),
-                roots: vec![root.clone()],
-            },
-        )]);
+        let mut ready = test_ready(rule.clone(), vec![root.clone()]);
         let old = SystemTime::now() - Duration::from_secs(9 * 24 * 60 * 60);
         for name in ["allowed.tmp", "replaced.tmp", "locked.tmp", "hardlink.tmp"] {
             write_old(&fixture.path().join(name), &[1, 2, 3, 4], old);
@@ -700,19 +768,20 @@ mod tests {
         let hardlink = fixture.path().join("has-link.bin");
         fs::hard_link(fixture.path().join("hardlink.tmp"), &hardlink).unwrap();
         let now = rules::windows_time_now();
-        assert!(matches!(
+        assert_eq!(
             prepare_item(
                 from_fixture(&rule, &root, "hardlink.tmp"),
-                &ready,
+                &mut ready,
                 &volumes,
                 now
-            ),
-            Err("protected_path_or_file")
-        ));
+            )
+            .unwrap_err(),
+            "protected_path_or_file"
+        );
         let items: Vec<_> = ["allowed.tmp", "replaced.tmp", "locked.tmp"]
             .into_iter()
             .map(|name| {
-                prepare_item(from_fixture(&rule, &root, name), &ready, &volumes, now).unwrap()
+                prepare_item(from_fixture(&rule, &root, name), &mut ready, &volumes, now).unwrap()
             })
             .collect();
         let plan = Plan {
@@ -736,7 +805,7 @@ mod tests {
             id.clone(),
             store.read("plan", &id).unwrap(),
             &volumes,
-            &ready,
+            &mut ready,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -755,7 +824,7 @@ mod tests {
             id.clone(),
             store.read("plan", &id).unwrap(),
             &volumes,
-            &ready,
+            &mut ready,
             &AtomicBool::new(true),
         )
         .unwrap();
@@ -766,7 +835,7 @@ mod tests {
             id.clone(),
             store.read("plan", &id).unwrap(),
             &volumes,
-            &ready,
+            &mut ready,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -803,16 +872,10 @@ mod tests {
             .into_iter()
             .find(|r| r.action == Action::OldTemp)
             .unwrap();
-        let ready = HashMap::from([(
-            rule.id.clone(),
-            ReadyRule {
-                rule: rule.clone(),
-                roots: vec![root.clone()],
-            },
-        )]);
+        let mut ready = test_ready(rule.clone(), vec![root.clone()]);
         let item = prepare_item(
             from_fixture(&rule, &root, "sample.tmp"),
-            &ready,
+            &mut ready,
             &volumes,
             rules::windows_time_now(),
         )

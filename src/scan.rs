@@ -254,6 +254,7 @@ pub struct Report {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Candidate {
     pub rule_id: String,
+    pub root: Location,
     pub location: Location,
     pub stamp: Stamp,
 }
@@ -413,6 +414,7 @@ pub fn run(options: Options, cancel: &AtomicBool) -> Result<Report> {
                                     row.eligible_files += 1;
                                     result.candidates.push(Candidate {
                                         rule_id: rule.id.clone(),
+                                        root: root.clone(),
                                         location: file.clone(),
                                         stamp,
                                     });
