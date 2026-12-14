@@ -28,9 +28,9 @@ description: Deep-scan mounted local Windows drives for stale temporary files, a
 ## 预览、确认和清理
 
 1. 实际清理请求先生成预览。使用扫描得到的 `scan_id` 执行 `.\scripts\spacesweep.ps1 Plan -SessionDir $session -Arguments @('--scan',$scanId)`。多个扫描可重复传 `--scan`。用户选择某个软件、功能或用途时，从相应发现的 `review` 读取节点 ID 传给 `--include-group`。要保留的节点传给 `--exclude-group`，也可按规则、盘或准确路径排除。按所选组的处理状态和预览实际条目汇报。如果扫描无可处理项或所选范围为空，说明对应原因。
-2. 给用户看该份计划的逐盘和规则分组、条目数、预计占用、影响和永久删除方式。提供 `plan_file` 供核对明细。只在最终的预览摘要末尾问一次「同意清理吗？」。用户对当前这份预览明确回复 `yes`、「同意」或「可以」即可执行。用户调整范围时，展示并确认新预览。
-3. 只把该预览的 `plan_id` 传给 `.\scripts\spacesweep.ps1 Apply -SessionDir $session -Arguments @($planId)`。文件操作由 Rust 执行器复核并提交。Chrome 运行导致的阻塞可请用户自行退出后重新扫描和预览。Windows 系统项、其他应用管理项提供对应入口。
-4. 清理完成后直接在对话汇报删除数量和各盘可用空间变化。存在待释放项、跳过、失败或取消时，交代对应结果。用户要核对逐项明细时提供本机 `receipt_file`。
+2. 给用户看该份计划的逐盘和规则分组、条目数、预计占用、影响和永久删除方式。若 `blocked_roots` 非空，按根目录说明运行中被阻止的应用或资源管理器占用，请用户退出对应应用后重新扫描。若 `prune_empty_directories` 为真，说明缓存目录内清空后的空子目录会一并删除（根目录保留）。提供 `plan_file` 供核对明细。只在最终的预览摘要末尾问一次「同意清理吗？」。用户对当前这份预览明确回复 `yes`、「同意」或「可以」即可执行。用户调整范围时，展示并确认新预览。
+3. 只把该预览的 `plan_id` 传给 `.\scripts\spacesweep.ps1 Apply -SessionDir $session -Arguments @($planId)`。文件操作由 Rust 执行器复核并提交。浏览器或桌面应用运行导致的阻塞可请用户自行退出后重新扫描和预览。Windows 系统项、其他应用管理项提供对应入口。
+4. 清理完成后直接在对话汇报删除文件数、删后确认消失数（`verified_absent_files`）、移除的空子目录数（`removed_directories`）和各盘可用空间变化。若 `remaining_in_roots` 非空，按根目录说明剩余文件数、体积和原因（如运行中重建、新写入或规则外文件）。存在待释放项、跳过、失败或取消时，交代对应结果。用户要核对逐项明细时提供本机 `receipt_file`。
 
 ## 可视化报告
 

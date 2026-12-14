@@ -1493,4 +1493,46 @@ mod tests {
         }
         fs::remove_dir(&cache_data).unwrap();
     }
+
+    #[test]
+    fn preview_excludes_busy_files_as_in_use_and_hardlinks_as_protected() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state_dir = fixture.path().join("state");
+        let app_root = fixture.path().join("app");
+        let cache_data = app_root.join("Default/Cache/Cache_Data");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&cache_data).unwrap();
+        for name in ["index", "data_0", "f_000001", "f_000002"] {
+            fs::write(cache_data.join(name), b"cache").unwrap();
+        }
+        let hardlink_alias = fixture.path().join("linked-outside.bin");
+        fs::hard_link(cache_data.join("f_000002"), &hardlink_alias).unwrap();
+
+        let mut report = scan_directory(&app_root);
+        let store = Store::open(Some(&state_dir)).unwrap();
+        save_scan(&store, &mut report).unwrap();
+
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(cache_data.join("f_000001"))
+            .unwrap();
+        let preview = plan(
+            &store,
+            Selections {
+                scans: vec![report.scan_id.unwrap()],
+                include_group: Vec::new(),
+                exclude_group: Vec::new(),
+                exclude_rule: Vec::new(),
+                exclude_volume: Vec::new(),
+                exclude_file: Vec::new(),
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(preview.files, 2);
+        assert_eq!(preview.not_included["in_use"], 1);
+        assert_eq!(preview.not_included["protected_path_or_file"], 1);
+        assert!(preview.blocked_roots.is_empty());
+    }
 }

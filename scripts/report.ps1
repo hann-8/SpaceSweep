@@ -54,10 +54,18 @@ function Get-Percent($Part, $Whole) {
 function Get-ReasonLabel([string]$Code) {
     switch ($Code) {
         'access_denied' { '权限不足' }
+        'app_running' { '应用正在运行' }
+        'cache_layout_not_verified' { '缓存格式未通过核验' }
         'cancelled' { '用户取消' }
         'chrome_running' { 'Chrome 正在运行' }
         'chrome_cache_layout_not_verified' { '缓存布局待验证' }
         'chrome_version_not_verified' { 'Chrome 版本待验证' }
+        'filesystem_not_verified' { '非 NTFS 卷，未通过核验' }
+        'firefox_running' { 'Firefox 正在运行' }
+        'firefox_process_state_unavailable' { '无法确认 Firefox 运行状态' }
+        'in_use' { '文件被占用' }
+        'in_use_by_explorer' { '资源管理器正在占用' }
+        'protected_path_or_file' { '受保护路径或重解析点' }
         'reparse_or_offline' { '链接、挂载点或离线占位' }
         'time_limit' { '达到扫描时限' }
         'missing_or_changed' { '扫描时消失或变动' }
@@ -101,7 +109,10 @@ function Add-FindingTable($Rows, [switch]$Selectable) {
         $checkbox = if ($checkboxHeader) {
             "<td>$(New-ReviewChoice @($finding) "$($finding.label) $($finding.path)")</td>"
         }
-        Add-Section "<tr>$checkbox<td>$label<br><small class='muted path'>$location</small></td><td class='bytes'>$size</td><td class='bytes'>$items</td><td>$evidence<br><small class='muted path'>$examples</small></td></tr>"
+        $blockedTag = if ($finding.preview -and $finding.preview.blocked_by) {
+            " <span class='status'>$(Escape-Html (Get-ReasonLabel $finding.preview.blocked_by))</span>"
+        } else { '' }
+        Add-Section "<tr>$checkbox<td>$label$blockedTag<br><small class='muted path'>$location</small></td><td class='bytes'>$size</td><td class='bytes'>$items</td><td>$evidence<br><small class='muted path'>$examples</small></td></tr>"
     }
     Add-Section '</tbody></table></div>'
 }
@@ -137,7 +148,10 @@ function Add-ReviewPurpose($Rows) {
     $blockers = @($Rows | ForEach-Object {
         if ($_.preview.blocked_by) { Get-ReasonLabel $_.preview.blocked_by }
     } | Sort-Object -Unique)
-    $status = if ($available -gt 0) { "$(Format-Count $available) 项可进预览" }
+    $status = if ($available -gt 0 -and $blockers.Count) {
+        "$(Format-Count $available) 项可进预览；部分位置受阻（" + ($blockers -join '、') + '）'
+    }
+        elseif ($available -gt 0) { "$(Format-Count $available) 项可进预览" }
         elseif ($blockers.Count) { '当前不可进预览，' + ($blockers -join '、') }
         else { '当前仅供审核' }
     $locations = Format-Count $Rows.Count
@@ -426,8 +440,17 @@ if ($plan) {
     elseif ($plan.include_groups) {
         Add-Section '<p>所选范围当前没有能进预览的文件。可展开相应清理项查看处理状态。</p>'
     }
+    if ($plan.blocked_roots) {
+        $blockedList = foreach ($entry in $plan.blocked_roots.PSObject.Properties) {
+            '{0}（{1} 处根目录）' -f (Get-ReasonLabel $entry.Name), (Format-Count $entry.Value)
+        }
+        if ($blockedList) {
+            Add-Section "<p class='muted'>运行中或受阻未纳入：$(Escape-Html ($blockedList -join '、'))。退出对应应用后重新扫描即可纳入。</p>"
+        }
+    }
     if ($plan.action -eq 'permanent_delete' -and $plan.files -gt 0) {
-        Add-Section '<p><small>此计划使用永久删除。完整条目以本机计划文件为准。</small></p>'
+        $pruneNote = if ($plan.prune_empty_directories) { '，缓存目录内清空后的空子目录会一并删除（根目录保留）' } else { '' }
+        Add-Section "<p><small>此计划使用永久删除$pruneNote。完整条目以本机计划文件为准。</small></p>"
     }
 }
 else {
