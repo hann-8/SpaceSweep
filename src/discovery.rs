@@ -9,7 +9,7 @@ use crate::review::Review;
 use crate::rules;
 use crate::windows::{self, Location, Stamp, Volume};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     RecycleBin,
@@ -195,6 +195,8 @@ pub struct Report {
     pub findings: Vec<Finding>,
     pub checks: Vec<Check>,
     pub quick_elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attach_elapsed_ms: Option<u64>,
 }
 
 impl Report {

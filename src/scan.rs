@@ -521,6 +521,13 @@ pub fn run(options: Options, cancel: &AtomicBool) -> Result<Report> {
                 &covered,
             )?;
         }
+        attach_cleanup(
+            discovery,
+            &result.volumes,
+            &control,
+            now,
+            &mut result.candidates,
+        )?;
         crate::review::annotate(&mut discovery.findings);
         discovery.sort();
     }
@@ -528,6 +535,79 @@ pub fn run(options: Options, cancel: &AtomicBool) -> Result<Report> {
     result.stop_reason = control.reason.get();
     result.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(result)
+}
+
+fn attach_cleanup(
+    discovery: &mut discovery::Report,
+    volumes: &[Volume],
+    control: &Control<'_>,
+    now: u64,
+    candidates: &mut Vec<Candidate>,
+) -> Result<()> {
+    let started = Instant::now();
+    let rules_by_kind: HashMap<Kind, Rule> = rules::load()?
+        .into_iter()
+        .filter_map(|rule| Some((rule.layout?.kind(), rule)))
+        .collect();
+    for finding in &mut discovery.findings {
+        if control.stopped() {
+            break;
+        }
+        if finding.preview.is_some() {
+            continue;
+        }
+        let Some(rule) = rules_by_kind.get(&finding.kind) else {
+            continue;
+        };
+        let Some(root) = windows::locate(&finding.path, volumes) else {
+            continue;
+        };
+        if let Err(error) = windows::check_directory(&root) {
+            finding.preview = Some(discovery::PreviewSource {
+                rule_id: rule.id.clone(),
+                files: 0,
+                blocked_by: Some(error_reason(&error).into()),
+            });
+            continue;
+        }
+        if let Some(blocked_by) = rule.block_reason(&root, volumes) {
+            finding.preview = Some(discovery::PreviewSource {
+                rule_id: rule.id.clone(),
+                files: 0,
+                blocked_by: Some(blocked_by),
+            });
+            continue;
+        }
+        let mut files = 0;
+        match walk(&root, rule.recursive(), 0, control, None, |file, stamp, _| {
+            if rule.matches(&file.relative, stamp, now) {
+                files += 1;
+                candidates.push(Candidate {
+                    rule_id: rule.id.clone(),
+                    root: root.clone(),
+                    location: file.clone(),
+                    stamp,
+                });
+            }
+        }) {
+            Ok(_) => {
+                finding.preview = Some(discovery::PreviewSource {
+                    rule_id: rule.id.clone(),
+                    files,
+                    blocked_by: None,
+                });
+            }
+            Err(error) => {
+                finding.preview = Some(discovery::PreviewSource {
+                    rule_id: rule.id.clone(),
+                    files: 0,
+                    blocked_by: Some(error_reason(&error).into()),
+                });
+            }
+        }
+    }
+    discovery.attach_elapsed_ms = Some(started.elapsed().as_millis() as u64);
+    Ok(())
 }
 
 fn discover_recycle_bins(report: &mut discovery::Report, volumes: &[Volume], control: &Control) {
